@@ -1,9 +1,8 @@
 name: Build Shield TV 2017 Kernel (darcy + BBRv3)
 
 on:
-  schedule:
-    # Daily 01:30 CST (17:30 UTC), 90 minutes before Shield 03:00 auto-updater
-    - cron: "30 17 * * *"
+  # Triggered on demand by Shield TV daily 03:00 updater (or manual Web Panel / GitHub dispatch)
+  # whenever kernel.org publishes a newer stable kernel than the device's running version.
   workflow_dispatch:
     inputs:
       kernel_version:
