@@ -1,0 +1,52 @@
+name: Build Dual-Slot U-Boot (darcy)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag for dual-slot U-Boot"
+        required: false
+        default: "uboot-dualslot-v1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-uboot:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bison flex bc device-tree-compiler u-boot-tools python3 python3-dev \
+            python3-setuptools python3-pyelftools swig \
+            libssl-dev libgnutls28-dev uuid-dev git
+
+      - name: Build and verify dual-slot U-Boot
+        run: |
+          chmod +x scripts/build-uboot.sh scripts/make-bootimg.py
+          ./scripts/build-uboot.sh
+
+      - name: Publish U-Boot release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || 'uboot-dualslot-v1' }}
+          name: "Dual-Slot U-Boot for SHIELD TV 2017 (${{ inputs.release_tag || 'uboot-dualslot-v1' }})"
+          make_latest: false
+          body: |
+            NVIDIA SHIELD TV 2017 (`darcy` / P2894) Dual-Slot U-Boot `2025.07`:
+            - Enables internal eMMC (`sdhci@700b0600`) + FAT32 read/write on `CAC` (`mmc 0:14`)
+            - One-shot trial kernel boot (`try.flag` deleted before `bootm`, loaded at `0xa0000000`)
+            - Automatic panic / 150s Tegra watchdog recovery directly into `slot-stable.itb` (no fastboot hang)
+            - Built-in Tier-3 fallback to `LNX` embedded FIT (`cboot_fit_start`)
+          files: |
+            dist/u-boot-p2894-dualslot.bin
+            dist/u-boot-p2894-dualslot.bin.gz
+            dist/make-bootimg.py
+            dist/u-boot-initial-env.txt
+            dist/SHA256SUMS.txt

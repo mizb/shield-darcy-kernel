@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * NVIDIA SHIELD TV 2017 (darcy) — Headless Debian 13 Gateway System DTS
+ * Boots directly from internal eMMC UDA (PARTLABEL=UDA), disables unused
+ * SDIO Wi-Fi and Bluetooth UART to avoid missing proprietary firmware delays
+ * and lower idle power consumption.
+ */
+#include "darcy.dts"
+
+/ {
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0x70006000 console=ttyS0,115200n8 console=tty0 fbcon=font:TER16x32 consoleblank=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=10 printk.devkmsg=on video=HDMI-A-1:1920x1080@60 cfg80211.ieee80211_regdom=US root=PARTLABEL=UDA rootwait=30 rw";
+		darcy,system;
+	};
+};
+
+/* Dump records only for panics (KMSG_DUMP_PANIC) */
+&{/reserved-memory/ramoops@b0000000} {
+	max-reason = <1>;
+};
+
+/* Disable unused onboard Wi-Fi (SDIO) and Bluetooth (UARTD) on headless wired gateway */
+&{/mmc@700b0200} {
+	status = "disabled";
+};
+
+&{/serial@70006300} {
+	status = "disabled";
+};

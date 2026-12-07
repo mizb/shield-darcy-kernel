@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+KERNEL_VER="${1:-}"
+if [[ -z "$KERNEL_VER" ]]; then
+  echo "Usage: $0 <kernel_version> (e.g. 7.3.8)" >&2
+  exit 1
+fi
+
+MAJOR="${KERNEL_VER%%.*}"
+MINOR_REST="${KERNEL_VER#*.}"
+MINOR="${MINOR_REST%%.*}"
+SERIES="${MAJOR}.${MINOR}"
+
+WORK="${WORK_DIR:-$ROOT/build/work}"
+SRC="$WORK/linux-${KERNEL_VER}"
+OUT="$WORK/linux-out"
+STAGE="$WORK/stage"
+DIST="${DIST_DIR:-$ROOT/dist}"
+
+mkdir -p "$WORK" "$OUT" "$STAGE" "$DIST"
+
+TARBALL="$WORK/linux-${KERNEL_VER}.tar.xz"
+TAR_URL="https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${KERNEL_VER}.tar.xz"
+if [[ ! -f "$TARBALL" ]]; then
+  echo "[1/7] Downloading Linux ${KERNEL_VER} from kernel.org..."
+  curl -fsSL -o "$TARBALL" "$TAR_URL"
+fi
+
+rm -rf "$SRC" "$OUT" "$STAGE"
+mkdir -p "$OUT" "$STAGE"
+echo "[2/7] Extracting Linux ${KERNEL_VER}..."
+tar -xf "$TARBALL" -C "$WORK"
+
+echo "[3/7] Fetching & applying BBRv3 patch (series ${SERIES})..."
+BBR_PATCH="$WORK/bbrv3-linux-${SERIES}.patch"
+BBR_URL="https://raw.githubusercontent.com/byJoey/Actions-bbr-v3/main/patches/bbrv3-linux-${SERIES}.patch"
+if ! curl -fsSL -o "$BBR_PATCH" "$BBR_URL"; then
+  echo "No exact BBRv3 patch for ${SERIES}; querying latest available from byJoey/Actions-bbr-v3..."
+  LATEST_PATCH_URL=$(curl -fsSL https://api.github.com/repos/byJoey/Actions-bbr-v3/contents/patches \
+    | python3 -c 'import sys,json,re; items=[x for x in json.load(sys.stdin) if re.match(r"bbrv3-linux-\d+\.\d+\.patch$", x["name"])]; items.sort(key=lambda x:[int(n) for n in re.findall(r"\d+", x["name"])]); print(items[-1]["download_url"])')
+  curl -fsSL -o "$BBR_PATCH" "$LATEST_PATCH_URL"
+fi
+
+pushd "$SRC" >/dev/null
+if patch -p1 --forward --dry-run < "$BBR_PATCH" >/dev/null 2>&1; then
+  patch -p1 --forward < "$BBR_PATCH"
+elif patch -p1 --forward --fuzz=3 --dry-run < "$BBR_PATCH" >/dev/null 2>&1; then
+  echo "  -> BBRv3 applied cleanly with fuzz<=3"
+  patch -p1 --forward --fuzz=3 < "$BBR_PATCH"
+else
+  echo "ERROR: BBRv3 patch does not apply cleanly to Linux ${KERNEL_VER}; refusing to publish broken build!" >&2
+  exit 2
+fi
+grep -q '^#define BBR_VERSION[[:space:]]*3' net/ipv4/tcp_bbr.c || { echo "ERROR: BBR_VERSION 3 missing after patch!" >&2; exit 2; }
+echo "  -> Verified BBR_VERSION=3 in net/ipv4/tcp_bbr.c"
+
+echo "[4/7] Applying Shield TV (darcy) hardware patches..."
+# Core hardware patches (thermal throttle, 2014.5MHz DFLL clock, Tegra210 EMC refresh)
+REQUIRED_PATCHES="0002-thermal-drivers-tegra-soctherm-throttle-at-the-hot-trip.patch 0003-clk-tegra-dfll-stop-cpu-speedo-2-at-2014.5-mhz-for-the-shield-tv.patch 0007-memory-tegra210-emc-apply-the-requested-refresh-rate.patch"
+for p in "$ROOT"/patches/linux/*.patch; do
+  bn="$(basename "$p")"
+  if patch -p1 --forward --dry-run < "$p" >/dev/null 2>&1; then
+    echo "  -> applying $bn"
+    patch -p1 --forward < "$p"
+  elif patch -p1 --reverse --dry-run < "$p" >/dev/null 2>&1; then
+    echo "  -> already merged upstream: $bn"
+  elif patch -p1 --forward --fuzz=3 --dry-run < "$p" >/dev/null 2>&1; then
+    echo "  -> applying $bn (fuzz<=3)"
+    patch -p1 --forward --fuzz=3 < "$p"
+  else
+    if echo "$REQUIRED_PATCHES" | grep -qw "$bn"; then
+      echo "ERROR: required darcy hardware patch failed: $bn" >&2
+      exit 3
+    else
+      echo "  -> skipping optional headless-unused GPU patch: $bn"
+    fi
+  fi
+done
+popd >/dev/null
+
+echo "[5/7] Configuring & compiling Tegra210 ARM64 kernel + modules..."
+CROSS="${CROSS_COMPILE:-aarch64-linux-gnu-}"
+if [[ "$(uname -m)" == "aarch64" ]]; then
+  CROSS=""
+fi
+KMAKE=(make -C "$SRC" "O=$OUT" ARCH=arm64)
+[[ -n "$CROSS" ]] && KMAKE+=("CROSS_COMPILE=$CROSS")
+
+"${KMAKE[@]}" -s defconfig
+{
+  grep -oE '^config ARCH_[A-Z0-9_]+' "$SRC/arch/arm64/Kconfig.platforms" |
+    awk '$2 != "ARCH_TEGRA" { print "# CONFIG_" $2 " is not set" }'
+  cat "$ROOT/kernel/darcy.config"
+  cat "$ROOT/kernel/shield-gateway.config"
+} > "$OUT/darcy.fragment"
+
+"$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" "$OUT/.config" "$OUT/darcy.fragment" >/dev/null
+"${KMAKE[@]}" -s olddefconfig
+
+for req in CONFIG_ARCH_TEGRA_210_SOC CONFIG_R8169 CONFIG_TEGRA_WATCHDOG CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_FQ CONFIG_VFAT_FS CONFIG_TUN CONFIG_IP_ADVANCED_ROUTER CONFIG_PWM_FAN CONFIG_SENSORS_INA3221 CONFIG_IKCONFIG_PROC; do
+  grep -qx "${req}=y" "$OUT/.config" || { echo "ERROR: ${req}=y missing in final .config!" >&2; exit 4; }
+done
+
+"${KMAKE[@]}" -s -j"$(nproc)" Image.gz modules
+KREL="$("${KMAKE[@]}" -s kernelrelease)"
+echo "  -> Built kernelrelease: ${KREL}"
+
+echo "[6/7] Compiling darcy-system.dtb, firmware-only initramfs, and FIT image..."
+cpp -nostdinc -undef -x assembler-with-cpp -D__DTS__ \
+  -I "$SRC/arch/arm64/boot/dts" -I "$SRC/include" -I "$ROOT/kernel/dts" \
+  -o "$STAGE/darcy-system.dts.pre" "$ROOT/kernel/dts/darcy-system.dts"
+dtc -q -I dts -O dtb -o "$STAGE/darcy.dtb" "$STAGE/darcy-system.dts.pre"
+
+# Fetch pinned open-source firmware blobs (XUSB host + RTL8168g Ethernet PHY)
+FW_COMMIT="2627913c0f298b6b2f4206e3bdabec5ed90c9a52"
+FW_DIR="$WORK/firmware"
+mkdir -p "$FW_DIR/nvidia/tegra210" "$FW_DIR/rtl_nic"
+curl -fsSL -o "$FW_DIR/nvidia/tegra210/xusb.bin" \
+  "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/nvidia/tegra210/xusb.bin?id=${FW_COMMIT}"
+curl -fsSL -o "$FW_DIR/rtl_nic/rtl8168g-2.fw" \
+  "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtl_nic/rtl8168g-2.fw?id=${FW_COMMIT}"
+echo "941873a6a70993b5c40a608cedc4608c281458c11949092d4bce125b96a92025  $FW_DIR/nvidia/tegra210/xusb.bin" | sha256sum -c -
+echo "f878ec719f78e0b104bc73362a9862611858bec893f58a1b3b289a0a57d71d25  $FW_DIR/rtl_nic/rtl8168g-2.fw" | sha256sum -c -
+
+gcc -O2 -o "$STAGE/gen_init_cpio" "$SRC/usr/gen_init_cpio.c"
+cat > "$STAGE/initramfs.list" <<EOF
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+dir /proc 0755 0 0
+dir /sys 0755 0 0
+dir /lib 0755 0 0
+dir /lib/firmware 0755 0 0
+dir /lib/firmware/nvidia 0755 0 0
+dir /lib/firmware/nvidia/tegra210 0755 0 0
+dir /lib/firmware/rtl_nic 0755 0 0
+file /lib/firmware/nvidia/tegra210/xusb.bin $FW_DIR/nvidia/tegra210/xusb.bin 0644 0 0
+file /lib/firmware/rtl_nic/rtl8168g-2.fw $FW_DIR/rtl_nic/rtl8168g-2.fw 0644 0 0
+EOF
+"$STAGE/gen_init_cpio" -t 0 "$STAGE/initramfs.list" | gzip -9 -n > "$STAGE/initramfs.cpio.gz"
+
+cp "$OUT/arch/arm64/boot/Image.gz" "$STAGE/Image.gz"
+cp "$ROOT/kernel/darcy.its" "$STAGE/darcy.its"
+FIT_NAME="darcy-kernel-${KREL}.itb"
+(cd "$STAGE" && mkimage -q -f darcy.its "$DIST/$FIT_NAME")
+
+FIT_SIZE=$(stat -c %s "$DIST/$FIT_NAME")
+if (( FIT_SIZE > 24000000 )); then
+  echo "ERROR: FIT size $FIT_SIZE exceeds safe 24MB limit!" >&2
+  exit 5
+fi
+
+echo "[7/7] Packaging stripped kernel modules & release metadata..."
+MOD_STAGE="$STAGE/modroot"
+mkdir -p "$MOD_STAGE"
+"${KMAKE[@]}" -s INSTALL_MOD_PATH="$MOD_STAGE" INSTALL_MOD_STRIP=1 modules_install
+rm -f "$MOD_STAGE/lib/modules/${KREL}/build" "$MOD_STAGE/lib/modules/${KREL}/source"
+MOD_NAME="modules-${KREL}.tar.gz"
+tar -C "$MOD_STAGE/lib/modules" -czf "$DIST/$MOD_NAME" "${KREL}"
+
+FIT_SHA=$(sha256sum "$DIST/$FIT_NAME" | awk '{print $1}')
+MOD_SHA=$(sha256sum "$DIST/$MOD_NAME" | awk '{print $1}')
+cat > "$DIST/release-meta.json" <<EOF
+{
+  "kernel_version": "${KERNEL_VER}",
+  "kernel_release": "${KREL}",
+  "bbr_version": 3,
+  "bbr_cong_name": "bbr",
+  "fit_file": "${FIT_NAME}",
+  "fit_size": ${FIT_SIZE},
+  "fit_sha256": "${FIT_SHA}",
+  "modules_file": "${MOD_NAME}",
+  "modules_sha256": "${MOD_SHA}",
+  "built_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF
+(cd "$DIST" && sha256sum "$FIT_NAME" "$MOD_NAME" release-meta.json > SHA256SUMS.txt)
+ls -lh "$DIST"
+cat "$DIST/release-meta.json"

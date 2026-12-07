@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mizb <mizb@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:45:00 +0800
+Subject: [PATCH] board: nvidia: p2894: Dual-slot FAT32 CAC boot & automatic watchdog rollback
+
+Enable internal eMMC (sdhci@700b0600, mmc0) and FAT32 read/write support so
+U-Boot can perform 100% brick-proof one-shot trial kernel boots from the
+unused 256 MiB CAC partition (mmc 0:14) without ever rewriting LNX:
+
+1. Try-boot flow: if CAC:/try.flag exists (and the previous boot did not
+   crash/watchdog-reset), U-Boot deletes try.flag BEFORE booting
+   CAC:/slot-try.itb at 0xa0000000 (clean 256 MiB DRAM window well clear
+   of kernel, cboot FIT, framebuffer@92cc3000, and ramoops@b0000000).
+2. Auto-rollback: if the trial kernel panics (panic=10) or hangs until
+   the 150 s Tegra hardware watchdog resets the board, U-Boot sets
+   darcy_crashed=1, skips fastboot lockup for system payloads, skips
+   slot-try.itb, and immediately boots CAC:/slot-stable.itb.
+3. Ultimate fallback: if MMC or CAC:/slot-stable.itb is unavailable or
+   corrupt, U-Boot falls straight through to cboot_fit_start embedded in
+   LNX itself.
+4. Appends darcy.slot=<try|stable|builtin> (and darcy.crashed=1 when
+   recovering) to kernel bootargs for unambiguous Linux commit/rollback.
+---
+ arch/arm/dts/tegra210-p2894.dts |  7 +++++++
+ board/nvidia/p2894/p2894.c      | 32 +++++++++++++++++++++++++-------
+ board/nvidia/p2894/p2894.env    | 41 +++++++++++++++++++++++++++++++++++------
+ configs/p2894_defconfig         | 15 +++++++++++----
+ 4 files changed, 78 insertions(+), 17 deletions(-)
+
+diff --git a/arch/arm/dts/tegra210-p2894.dts b/arch/arm/dts/tegra210-p2894.dts
+index d7c396a4..9c40a812 100644
+--- a/arch/arm/dts/tegra210-p2894.dts
++++ b/arch/arm/dts/tegra210-p2894.dts
+@@ -20,6 +20,7 @@
+ 
+ 	aliases {
+ 		i2c0 = "/i2c@7000d000";
++		mmc0 = "/sdhci@700b0600";
+ 	};
+ 
+ 	/* Replaced by the memory map cboot hands over */
+@@ -47,6 +48,12 @@
+ 		clock-frequency = <400000>;
+ 	};
+ 
++	sdhci@700b0600 {
++		status = "okay";
++		bus-width = <8>;
++		non-removable;
++	};
++
+ 	clocks {
+ 		compatible = "simple-bus";
+ 		#address-cells = <1>;
+diff --git a/board/nvidia/p2894/p2894.c b/board/nvidia/p2894/p2894.c
+index 3d41e227..7f22e901 100644
+--- a/board/nvidia/p2894/p2894.c
++++ b/board/nvidia/p2894/p2894.c
+@@ -741,10 +741,20 @@ void nvidia_board_late_init(void)
+ 	if (payload && ramoops_layout(payload, &oops) &&
+ 	    (!system_payload || dump_recorded(&oops) || watchdog_reset()) &&
+ 	    report_last_log(&oops)) {
+-		secs = env_get_ulong("darcy_log_secs", 10, 60);
+-		printf("Rebooting into the bootloader menu (fastboot) in %lu s\n",
+-		       secs);
+-		mdelay(secs * 1000);
+-		reboot_to(true);
++		if (system_payload) {
++			printf("DARCY: crash/watchdog detected, auto-recovering via stable fallback in 2 s...\n");
++			env_set("darcy_crashed", "1");
++			mdelay(2000);
++		} else {
++			secs = env_get_ulong("darcy_log_secs", 10, 60);
++			printf("Rebooting into the bootloader menu (fastboot) in %lu s\n",
++			       secs);
++			mdelay(secs * 1000);
++			reboot_to(true);
++		}
++	} else if (system_payload && watchdog_reset()) {
++		printf("DARCY: watchdog reset detected (no ramoops), skipping trial slot...\n");
++		env_set("darcy_crashed", "1");
+ 	}
+ 
+ 	if (fit || (fb_in_use() && video_is_active()))
+@@ -756,18 +766,26 @@ void nvidia_board_late_init(void)
+ /* Tag the kernel command line, so report_last_log() knows the log again */
+ static int tag_bootargs(void *blob)
+ {
+-	const char *args;
++	const char *args, *slot, *crashed;
+ 	char *tagged;
+ 	int node, err;
+ 
+ 	node = fdt_find_or_add_subnode(blob, 0, "chosen");
+ 	if (node < 0)
+ 		return node;
+ 
+ 	args = fdt_getprop(blob, node, "bootargs", NULL);
+-	tagged = malloc((args ? strlen(args) + 1 : 0) + sizeof(LOG_TAG));
++	slot = env_get("darcy_boot_slot");
++	if (!slot || !*slot)
++		slot = "builtin";
++	crashed = env_get("darcy_crashed");
++	tagged = malloc((args ? strlen(args) + 1 : 0) + sizeof(LOG_TAG) +
++			strlen(slot) + 48);
+ 	if (!tagged)
+ 		return -FDT_ERR_NOSPACE;
+ 
+-	sprintf(tagged, "%s%s" LOG_TAG, args ? args : "", args ? " " : "");
++	sprintf(tagged, "%s%s" LOG_TAG " darcy.slot=%s%s",
++		args ? args : "", args ? " " : "", slot,
++		(crashed && !strcmp(crashed, "1")) ? " darcy.crashed=1" : "");
+ 	err = fdt_setprop_string(blob, node, "bootargs", tagged);
+ 	free(tagged);
+ 
+diff --git a/board/nvidia/p2894/p2894.env b/board/nvidia/p2894/p2894.env
+index 1b453e11..c48d9a72 100644
+--- a/board/nvidia/p2894/p2894.env
++++ b/board/nvidia/p2894/p2894.env
+@@ -16,12 +16,41 @@ darcy_watchdog=150
+ /* Seconds U-Boot shows a kernel's log before it reboots into fastboot */
+ darcy_log_secs=60
+ 
++/* Clean 256 MiB DRAM window (0xa0000000..0xafffffff), clear of fb & ramoops */
++darcy_fit_addr=0xa0000000
++darcy_boot_slot=builtin
++
+ darcy_boot=
++	setenv fdt_high;
++	if mmc dev 0; then
++		setenv cac_part 14;
++		part number mmc 0 CAC cac_part;
++		if test "${darcy_crashed}" != "1"; then
++			if fatsize mmc 0:${cac_part} try.flag; then
++				echo "DARCY: trial boot requested on CAC part ${cac_part}";
++				fatrm mmc 0:${cac_part} try.flag;
++				if fatload mmc 0:${cac_part} ${darcy_fit_addr} slot-try.itb; then
++					setenv darcy_boot_slot try;
++					echo "DARCY: booting trial FIT from CAC:/slot-try.itb";
++					bootm ${darcy_fit_addr};
++					echo "DARCY: trial FIT bootm failed, falling back to stable!";
++				fi;
++			fi;
++		else
++			echo "DARCY: crash/watchdog recovery -> skipping trial slot";
++			if fatsize mmc 0:${cac_part} try.flag; then
++				fatrm mmc 0:${cac_part} try.flag;
++			fi;
++		fi;
++		if fatload mmc 0:${cac_part} ${darcy_fit_addr} slot-stable.itb; then
++			setenv darcy_boot_slot stable;
++			echo "DARCY: booting stable FIT from CAC:/slot-stable.itb";
++			bootm ${darcy_fit_addr};
++			echo "DARCY: stable FIT bootm failed, falling back to LNX built-in!";
++		fi;
++	else
++		echo "DARCY: mmc 0 unavailable, falling back to LNX built-in!";
++	fi;
+ 	if test -n "${cboot_fit_start}"; then
+-		setenv fdt_high;
+-		echo "Booting the FIT image at ${cboot_fit_start}";
++		setenv darcy_boot_slot builtin;
++		echo "DARCY: booting LNX built-in fallback FIT at ${cboot_fit_start}";
+ 		bootm ${cboot_fit_start};
+ 	fi;
+ 	echo "Nothing to boot.";
+diff --git a/configs/p2894_defconfig b/configs/p2894_defconfig
+index 0ae2a41c..f19e840c 100644
+--- a/configs/p2894_defconfig
++++ b/configs/p2894_defconfig
+@@ -22,16 +22,23 @@ CONFIG_SYS_PROMPT="SHIELD (P2894) # "
+ CONFIG_HUSH_PARSER=y
+ # CONFIG_CMD_IMI is not set
+ # CONFIG_CMD_SAVEENV is not set
+-# CONFIG_CMD_MMC is not set
++CONFIG_CMD_MMC=y
++CONFIG_CMD_PART=y
++CONFIG_CMD_FAT=y
+ # CONFIG_CMD_SF is not set
+ CONFIG_CMD_SETEXPR=y
+ CONFIG_ENV_IS_NOWHERE=y
+ # CONFIG_ENV_IS_IN_MMC is not set
+ CONFIG_NO_NET=y
+ # CONFIG_EFI_LOADER is not set
+ # CONFIG_BOOTSTD is not set
+-# CONFIG_MMC_WRITE is not set
+-# CONFIG_FAT_WRITE is not set
++CONFIG_MMC_SDHCI=y
++CONFIG_MMC_SDHCI_TEGRA=y
++CONFIG_MMC_WRITE=y
++CONFIG_FS_FAT=y
++CONFIG_FAT_WRITE=y
++CONFIG_EFI_PARTITION=y
++CONFIG_PARTITION_UUIDS=y
+ # CONFIG_USB is not set
+ CONFIG_SYS_I2C_TEGRA=y
+ CONFIG_SYS_NS16550=y
+-- 
+2.47.0

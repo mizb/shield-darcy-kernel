@@ -1,0 +1,101 @@
+name: Build Shield TV 2017 Kernel (darcy + BBRv3)
+
+on:
+  schedule:
+    # Daily 01:30 CST (17:30 UTC), 90 minutes before Shield 03:00 auto-updater
+    - cron: "30 17 * * *"
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Specific Linux version (leave empty for latest kernel.org stable)"
+        required: false
+        default: ""
+      force:
+        description: "Force rebuild even if release tag already exists"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-darcy-kernel
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      should_build: ${{ steps.ver.outputs.should_build }}
+    steps:
+      - name: Resolve target kernel version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VER: ${{ inputs.kernel_version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [[ -n "$INPUT_VER" ]]; then
+            VER="$INPUT_VER"
+          else
+            VER=$(curl -fsSL https://www.kernel.org/releases.json | python3 -c '
+          import sys, json
+          data = json.load(sys.stdin)
+          st = [r["version"] for r in data.get("releases", []) if r.get("moniker") == "stable"]
+          print(st[0] if st else data["latest_stable"]["version"])
+          ')
+          fi
+          TAG="v${VER}-darcy-bbrv3"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [[ "$FORCE" == "true" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Force build enabled for $TAG"
+          elif gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists; skipping build."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "New kernel release needed: $TAG"
+          fi
+
+  build-kernel:
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bison flex bc kmod cpio libssl-dev libelf-dev \
+            device-tree-compiler u-boot-tools xz-utils curl python3 patch
+
+      - name: Compile darcy + BBRv3 kernel FIT & modules
+        run: |
+          chmod +x scripts/build-kernel.sh
+          ./scripts/build-kernel.sh "${{ needs.check-version.outputs.version }}"
+
+      - name: Publish Kernel Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-version.outputs.tag }}
+          name: "Shield TV 2017 Kernel ${{ needs.check-version.outputs.version }}-darcy-bbrv3"
+          make_latest: true
+          body: |
+            Automated ARM64 mainline kernel build for **NVIDIA SHIELD TV 2017 (`darcy`)**:
+            - Linux `${{ needs.check-version.outputs.version }}` + **BBRv3 (`BBR_VERSION=3`)** + `fq`
+            - Tegra210 `darcy` hardware patches (2014.5 MHz DFLL, soctherm, EMC refresh, PWM fan, INA3221, RTL8168g, `tegra_wdt`)
+            - Ready for zero-flash dual-slot `CAC:/slot-try.itb` trial boot with automatic watchdog rollback.
+          files: |
+            dist/darcy-kernel-*.itb
+            dist/modules-*.tar.gz
+            dist/release-meta.json
+            dist/SHA256SUMS.txt
