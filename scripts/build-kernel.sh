@@ -99,10 +99,10 @@ KMAKE=(make -C "$SRC" "O=$OUT" ARCH=arm64)
 "$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" "$OUT/.config" "$OUT/darcy.fragment" >/dev/null
 "${KMAKE[@]}" -s olddefconfig
 
-for req in CONFIG_ARCH_TEGRA_210_SOC CONFIG_R8169 CONFIG_TEGRA_WATCHDOG CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_FQ CONFIG_VFAT_FS CONFIG_TUN CONFIG_IP_ADVANCED_ROUTER CONFIG_IKCONFIG_PROC; do
+for req in CONFIG_ARCH_TEGRA_210_SOC CONFIG_R8169 CONFIG_TEGRA_WATCHDOG CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_FQ CONFIG_VFAT_FS CONFIG_TUN CONFIG_IP_ADVANCED_ROUTER CONFIG_IKCONFIG_PROC CONFIG_DEBUG_INFO_NONE; do
   grep -qx "${req}=y" "$OUT/.config" || { echo "ERROR: ${req}=y missing in final .config!" >&2; exit 4; }
 done
-for req_m in CONFIG_SENSORS_PWM_FAN CONFIG_SENSORS_INA3221 CONFIG_ZRAM; do
+for req_m in CONFIG_SENSORS_PWM_FAN CONFIG_SENSORS_INA3221 CONFIG_ZRAM CONFIG_TEGRA_SOCTHERM CONFIG_PWM_TEGRA CONFIG_TEGRA210_EMC CONFIG_NF_TABLES CONFIG_NFT_TPROXY; do
   grep -Eq "^${req_m}=[ym]$" "$OUT/.config" || { echo "ERROR: ${req_m} missing in final .config!" >&2; exit 4; }
 done
 
@@ -116,14 +116,19 @@ cpp -nostdinc -undef -x assembler-with-cpp -D__DTS__ \
   -o "$STAGE/darcy-system.dts.pre" "$ROOT/kernel/dts/darcy-system.dts"
 dtc -q -I dts -O dtb -o "$STAGE/darcy.dtb" "$STAGE/darcy-system.dts.pre"
 
-# Fetch pinned open-source firmware blobs (XUSB host + RTL8168g Ethernet PHY)
+# Fetch pinned open-source firmware blobs (XUSB host + RTL8168g Ethernet PHY) with mirror fallback
 FW_COMMIT="2627913c0f298b6b2f4206e3bdabec5ed90c9a52"
 FW_DIR="$WORK/firmware"
 mkdir -p "$FW_DIR/nvidia/tegra210" "$FW_DIR/rtl_nic"
-curl -fsSL -o "$FW_DIR/nvidia/tegra210/xusb.bin" \
-  "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/nvidia/tegra210/xusb.bin?id=${FW_COMMIT}"
-curl -fsSL -o "$FW_DIR/rtl_nic/rtl8168g-2.fw" \
-  "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtl_nic/rtl8168g-2.fw?id=${FW_COMMIT}"
+fetch_fw() {
+  local rel="$1" dst="$2"
+  curl -fsSL --connect-timeout 15 --max-time 45 -o "$dst" \
+    "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/${FW_COMMIT}/${rel}" || \
+  curl -fsSL --connect-timeout 15 --max-time 45 -o "$dst" \
+    "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/${rel}?id=${FW_COMMIT}"
+}
+fetch_fw "nvidia/tegra210/xusb.bin" "$FW_DIR/nvidia/tegra210/xusb.bin"
+fetch_fw "rtl_nic/rtl8168g-2.fw" "$FW_DIR/rtl_nic/rtl8168g-2.fw"
 echo "941873a6a70993b5c40a608cedc4608c281458c11949092d4bce125b96a92025  $FW_DIR/nvidia/tegra210/xusb.bin" | sha256sum -c -
 echo "f878ec719f78e0b104bc73362a9862611858bec893f58a1b3b289a0a57d71d25  $FW_DIR/rtl_nic/rtl8168g-2.fw" | sha256sum -c -
 
