@@ -25,6 +25,8 @@ for p in "$ROOT"/patches/u-boot/*.patch; do
   echo "  -> applying $(basename "$p")"
   git -C "$SRC" apply --whitespace=nowarn "$p"
 done
+python3 "$ROOT/scripts/apply-uboot-dualslot.py" "$SRC"
+git -C "$SRC" --no-pager diff --stat
 
 echo "[3/5] Building p2894 dual-slot U-Boot..."
 CROSS="${CROSS_COMPILE:-aarch64-linux-gnu-}"
