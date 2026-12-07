@@ -99,14 +99,14 @@ KMAKE=(make -C "$SRC" "O=$OUT" ARCH=arm64)
 "$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" "$OUT/.config" "$OUT/darcy.fragment" >/dev/null
 "${KMAKE[@]}" -s olddefconfig
 
-for req in CONFIG_ARCH_TEGRA_210_SOC CONFIG_R8169 CONFIG_TEGRA_WATCHDOG CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_FQ CONFIG_VFAT_FS CONFIG_TUN CONFIG_IP_ADVANCED_ROUTER CONFIG_IKCONFIG_PROC CONFIG_DEBUG_INFO_NONE; do
+for req in CONFIG_ARCH_TEGRA_210_SOC CONFIG_R8169 CONFIG_TEGRA_WATCHDOG CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_FQ CONFIG_VFAT_FS CONFIG_TUN CONFIG_IP_ADVANCED_ROUTER CONFIG_IKCONFIG_PROC CONFIG_DEBUG_INFO_NONE CONFIG_PREEMPT_VOLUNTARY; do
   grep -qx "${req}=y" "$OUT/.config" || { echo "ERROR: ${req}=y missing in final .config!" >&2; exit 4; }
 done
 for req_m in CONFIG_SENSORS_PWM_FAN CONFIG_SENSORS_INA3221 CONFIG_ZRAM CONFIG_TEGRA_SOCTHERM CONFIG_PWM_TEGRA CONFIG_TEGRA210_EMC CONFIG_NF_TABLES CONFIG_NFT_TPROXY; do
   grep -Eq "^${req_m}=[ym]$" "$OUT/.config" || { echo "ERROR: ${req_m} missing in final .config!" >&2; exit 4; }
 done
 
-"${KMAKE[@]}" -s -j"$(nproc)" Image.gz modules
+"${KMAKE[@]}" -s -j"$(nproc)" KCFLAGS="-mtune=cortex-a57" Image.gz modules
 KREL="$("${KMAKE[@]}" -s kernelrelease)"
 echo "  -> Built kernelrelease: ${KREL}"
 
