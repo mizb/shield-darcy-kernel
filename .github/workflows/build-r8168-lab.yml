@@ -1,0 +1,35 @@
+name: Darcy r8168 driver lab
+
+on:
+  push:
+    branches: [codex/r8168-darcy-lab]
+    paths:
+      - .github/workflows/build-r8168-lab.yml
+      - scripts/r8168-lab/**
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install the ARM64 kernel build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bison flex bc kmod libssl-dev libelf-dev pkg-config xz-utils bzip2
+      - name: Build and verify the test module
+        run: bash scripts/r8168-lab/build.sh
+      - name: Keep the test module as a workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: r8168-darcy-7.3.8-test-module
+          path: dist/r8168-lab/
+          if-no-files-found: error
+          retention-days: 3
