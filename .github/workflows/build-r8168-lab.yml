@@ -23,7 +23,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
             bison flex bc kmod libssl-dev libelf-dev pkg-config xz-utils bzip2
+      - name: Check the ARM64 toolchain can link a userspace program
+        run: |
+          printf 'int main(void) { return 0; }\n' | \
+            aarch64-linux-gnu-gcc -x c - -o "$RUNNER_TEMP/arm64-link-check"
       - name: Build and verify the test module
         run: bash scripts/r8168-lab/build.sh
       - name: Keep the test module as a workflow artifact
