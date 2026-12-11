@@ -29,12 +29,19 @@ jobs:
         run: |
           printf 'int main(void) { return 0; }\n' | \
             aarch64-linux-gnu-gcc -x c - -o "$RUNNER_TEMP/arm64-link-check"
-      - name: Build and verify the test module
+      - name: Build and verify both test modules
         run: bash scripts/r8168-lab/build.sh
       - name: Keep the test module as a workflow artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: r8168-darcy-7.3.8-test-module
           path: dist/r8168-lab/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Keep the external firmware control as a workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: r8168-darcy-7.3.8-firmware-file-control
+          path: dist/r8168-firmware-file-lab/
           if-no-files-found: error
           retention-days: 3

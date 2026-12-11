@@ -4,7 +4,8 @@ export LC_ALL=C
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 out=$repo/dist/r8168-lab
-mkdir -p "$out"
+fw_out=$repo/dist/r8168-firmware-file-lab
+mkdir -p "$out" "$fw_out" "$work/firmware-file"
 cd "$work"
 download() {
     local name=$1 sha=$2 url=$3
@@ -22,9 +23,11 @@ download realtek.tar.bz2 61deb2a9cb7d6b08748ad51734b108da95d629712b64b204e2e6bd3
 python3 "$repo/scripts/r8168-lab/public-fit-input.py" published.itb inputs
 tar -xJf linux-7.3.8.tar.xz
 tar -xjf realtek.tar.bz2
+tar -xjf realtek.tar.bz2 -C "$work/firmware-file"
 src=$work/linux-7.3.8
 obj=$work/obj
 driver=$work/r8168-8.055.00/src
+fw_driver=$work/firmware-file/r8168-8.055.00/src
 
 apply_patch() {
     local file=$1
@@ -79,24 +82,40 @@ PY
 test "$("${kmake[@]}" -s kernelrelease)" = 7.3.8-darcy-bbrv3
 "${kmake[@]}" -j "$(nproc)" modules_prepare
 install -m 0644 inputs/release.symvers "$obj/Module.symvers"
-"${kmake[@]}" -j "$(nproc)" "M=$driver" modules
-ko=$driver/r8168.ko
-test "$(modinfo -F vermagic "$ko")" = '7.3.8-darcy-bbrv3 SMP preempt mod_unload aarch64'
-test "$(modinfo -F name "$ko")" = r8168
-test "$(modinfo -F license "$ko")" = GPL
-modinfo -F alias "$ko" | grep -i 'pci:v000010ECd00008168'
-aarch64-linux-gnu-readelf -h "$ko" | grep -E 'Machine:.*AArch64|Type:.*REL'
-aarch64-linux-gnu-nm -u "$ko" > imports.txt
-python3 - inputs/release.symvers imports.txt <<'PY'
+
+package_module() {
+    local ko=$1 dest=$2 expects_firmware=$3
+    test "$(modinfo -F vermagic "$ko")" = '7.3.8-darcy-bbrv3 SMP preempt mod_unload aarch64'
+    test "$(modinfo -F name "$ko")" = r8168
+    test "$(modinfo -F license "$ko")" = GPL
+    modinfo -F alias "$ko" | grep -i 'pci:v000010ECd00008168'
+    if [[ "$expects_firmware" == y ]]; then
+        modinfo -F firmware "$ko" | grep -Fx 'rtl_nic/rtl8168g-2.fw'
+    else
+        test -z "$(modinfo -F firmware "$ko")"
+    fi
+    aarch64-linux-gnu-readelf -h "$ko" | grep -E 'Machine:.*AArch64|Type:.*REL'
+    aarch64-linux-gnu-nm -u "$ko" > "$dest/imports.txt"
+    python3 - inputs/release.symvers "$dest/imports.txt" "$expects_firmware" <<'PY'
 from pathlib import Path
 import sys
 exports = {line.split('\t')[1] for line in Path(sys.argv[1]).read_text().splitlines()}
 imports = {words[1] for line in Path(sys.argv[2]).read_text().splitlines()
            if len(words := line.split()) == 2 and words[0] == 'U'}
 assert imports and imports <= exports, f'Symbols absent from the published kernel: {sorted(imports-exports)}'
+if sys.argv[3] == 'y':
+    assert 'release_firmware' in imports and any('request' in x and 'firmware' in x for x in imports), 'Firmware loader is absent'
 print(f'Validated {len(imports)} imports against the exact release image')
 PY
-install -m 0644 "$ko" "$out/r8168.ko"
-modinfo "$ko" > "$out/modinfo.txt"
-install -m 0644 imports.txt "$out/imports.txt"
-(cd "$out" && sha256sum r8168.ko > SHA256SUMS.txt)
+    install -m 0644 "$ko" "$dest/r8168.ko"
+    modinfo "$ko" > "$dest/modinfo.txt"
+    (cd "$dest" && sha256sum r8168.ko > SHA256SUMS.txt)
+}
+
+"${kmake[@]}" -j "$(nproc)" "M=$driver" ENABLE_USE_FIRMWARE_FILE=n modules
+package_module "$driver/r8168.ko" "$out" n
+
+# A diagnostic control: same vendor source, using the firmware file already installed on Shield.
+# This switches the vendor driver's firmware initialization path as well as its payload.
+"${kmake[@]}" -j "$(nproc)" "M=$fw_driver" ENABLE_USE_FIRMWARE_FILE=y modules
+package_module "$fw_driver/r8168.ko" "$fw_out" y
