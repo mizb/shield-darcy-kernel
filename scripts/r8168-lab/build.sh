@@ -89,23 +89,25 @@ package_module() {
     test "$(modinfo -F name "$ko")" = r8168
     test "$(modinfo -F license "$ko")" = GPL
     modinfo -F alias "$ko" | grep -i 'pci:v000010ECd00008168'
-    if [[ "$expects_firmware" == y ]]; then
-        modinfo -F firmware "$ko" | grep -Fx 'rtl_nic/rtl8168g-2.fw'
-    else
-        test -z "$(modinfo -F firmware "$ko")"
-    fi
     aarch64-linux-gnu-readelf -h "$ko" | grep -E 'Machine:.*AArch64|Type:.*REL'
+    aarch64-linux-gnu-readelf -p .modinfo "$ko" > "$work/module-metadata.txt"
     aarch64-linux-gnu-nm -u "$ko" > "$dest/imports.txt"
-    python3 - inputs/release.symvers "$dest/imports.txt" "$expects_firmware" <<'PY'
+    python3 - inputs/release.symvers "$dest/imports.txt" "$expects_firmware" "$work/module-metadata.txt" <<'PY'
 from pathlib import Path
-import sys
+import re, sys
 exports = {line.split('\t')[1] for line in Path(sys.argv[1]).read_text().splitlines()}
 imports = {words[1] for line in Path(sys.argv[2]).read_text().splitlines()
            if len(words := line.split()) == 2 and words[0] == 'U'}
 assert imports and imports <= exports, f'Symbols absent from the published kernel: {sorted(imports-exports)}'
+print(f'Validated {len(imports)} imports against the exact release image')
+metadata = Path(sys.argv[4]).read_text(encoding='ascii')
+tags = re.findall(r'^\s*\[[^\]\n]+\]\s+firmware=(\S+)\s*$', metadata, re.M)
 if sys.argv[3] == 'y':
     assert 'release_firmware' in imports and any('request' in x and 'firmware' in x for x in imports), 'Firmware loader is absent'
-print(f'Validated {len(imports)} imports against the exact release image')
+    assert 'rtl_nic/rtl8168g-2.fw' in tags, f'Unexpected module firmware tags: {tags}'
+    print('Verified the ELF .modinfo firmware tag: rtl_nic/rtl8168g-2.fw')
+else:
+    assert not tags, f'Embedded control unexpectedly declares firmware tags: {tags}'
 PY
     install -m 0644 "$ko" "$dest/r8168.ko"
     modinfo "$ko" > "$dest/modinfo.txt"
