@@ -29,6 +29,13 @@ obj=$work/obj
 driver=$work/r8168-8.055.00/src
 fw_driver=$work/firmware-file/r8168-8.055.00/src
 
+# Linux 7.3 no longer consumes EXTRA_CFLAGS. Preserve the vendor's actual
+# feature choices, including the conditional firmware mode, in both builds.
+for makefile in "$driver/Makefile" "$fw_driver/Makefile"; do
+    grep -E '^[[:blank:]]*EXTRA_CFLAGS[[:blank:]]*\+=' "$makefile" >/dev/null
+    sed -Ei 's/^([[:blank:]]*)EXTRA_CFLAGS([[:blank:]]*\+=)/\1ccflags-y\2/' "$makefile"
+done
+
 apply_patch() {
     local file=$1
     if patch --batch --silent -p1 --forward --dry-run < "$file"; then
@@ -114,10 +121,27 @@ PY
     (cd "$dest" && sha256sum r8168.ko > SHA256SUMS.txt)
 }
 
+verify_vendor_flags() {
+    local build_dir=$1 firmware_mode=$2 flag
+    local build_command="$build_dir/.r8168_n.o.cmd"
+    for flag in -DCONFIG_SOC_LAN -DCONFIG_R8168_NAPI -DCONFIG_R8168_VLAN -DENABLE_EEE; do
+        grep -F -- "$flag" "$build_command" >/dev/null || { printf 'Missing compiler flag: %s\n' "$flag" >&2; return 1; }
+    done
+    if [[ "$firmware_mode" == y ]]; then
+        grep -F -- '-DENABLE_USE_FIRMWARE_FILE' "$build_command" >/dev/null
+    elif grep -F -- '-DENABLE_USE_FIRMWARE_FILE' "$build_command" >/dev/null; then
+        printf 'The embedded build unexpectedly enabled the external firmware mode\n' >&2
+        return 1
+    fi
+    return 0
+}
+
 "${kmake[@]}" -j "$(nproc)" "M=$driver" ENABLE_USE_FIRMWARE_FILE=n modules
+verify_vendor_flags "$driver" n
 package_module "$driver/r8168.ko" "$out" n
 
 # A diagnostic control: same vendor source, using the firmware file already installed on Shield.
 # This switches the vendor driver's firmware initialization path as well as its payload.
 "${kmake[@]}" -j "$(nproc)" "M=$fw_driver" ENABLE_USE_FIRMWARE_FILE=y modules
+verify_vendor_flags "$fw_driver" y
 package_module "$fw_driver/r8168.ko" "$fw_out" y
