@@ -47,6 +47,10 @@ jobs:
           print(st[0] if st else data["latest_stable"]["version"])
           ')
           fi
+          if [[ ! "$VER" =~ ^[0-9]{1,4}\.[0-9]{1,4}(\.[0-9]{1,4})?$ ]]; then
+            echo 'ERROR: expected a numeric stable Linux version (e.g. 7.3.8)' >&2
+            exit 1
+          fi
           TAG="v${VER}-darcy-bbrv3"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -73,14 +77,16 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential clang lld llvm \
             bison flex bc kmod cpio libssl-dev libelf-dev \
             device-tree-compiler u-boot-tools xz-utils curl python3 patch
 
       - name: Compile darcy + BBRv3 kernel FIT & modules
+        env:
+          TARGET_KERNEL_VERSION: ${{ needs.check-version.outputs.version }}
         run: |
           chmod +x scripts/build-kernel.sh
-          ./scripts/build-kernel.sh "${{ needs.check-version.outputs.version }}"
+          ./scripts/build-kernel.sh "$TARGET_KERNEL_VERSION"
 
       - name: Publish Kernel Release
         uses: softprops/action-gh-release@v2
@@ -90,8 +96,8 @@ jobs:
           make_latest: true
           body: |
             Automated ARM64 mainline kernel build for **NVIDIA SHIELD TV 2017 (`darcy`)**:
-            - Linux `${{ needs.check-version.outputs.version }}` + **BBRv3 (`BBR_VERSION=3`)** + `fq`
-            - Tegra210 `darcy` hardware patches (2014.5 MHz DFLL, soctherm, EMC refresh, PWM fan, INA3221, RTL8168g, `tegra_wdt`)
+            - Linux `${{ needs.check-version.outputs.version }}` + **BBRv3 (`BBR_VERSION=3`)** + `fq` + **Clang ThinLTO (`CONFIG_LTO_CLANG_THIN`)**
+            - Tegra210 `darcy` hardware patches (2014.5 MHz DFLL, soctherm, EMC refresh, PWM fan, INA3221, RTL8168g, `tegra_wdt`), headless bootargs (`cma=8M`)
             - Ready for zero-flash dual-slot `CAC:/slot-try.itb` trial boot with automatic watchdog rollback.
           files: |
             dist/darcy-kernel-*.itb

@@ -3,8 +3,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KERNEL_VER="${1:-}"
-if [[ -z "$KERNEL_VER" ]]; then
+if [[ ! "$KERNEL_VER" =~ ^[0-9]{1,4}\.[0-9]{1,4}(\.[0-9]{1,4})?$ ]]; then
   echo "Usage: $0 <kernel_version> (e.g. 7.3.8)" >&2
+  exit 1
+fi
+
+# A rebuilt kernel must never re-use another image's /lib/modules directory.
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  BUILD_ID="gha${GITHUB_RUN_ID:?missing run ID}.${GITHUB_RUN_ATTEMPT:?missing run attempt}"
+else
+  BUILD_ID="local$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+fi
+if [[ ! "$BUILD_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,27}$ ]]; then
+  echo 'ERROR: invalid Darcy kernel build ID' >&2
   exit 1
 fi
 
@@ -80,13 +91,10 @@ for p in "$ROOT"/patches/linux/*.patch; do
 done
 popd >/dev/null
 
-echo "[5/7] Configuring & compiling Tegra210 ARM64 kernel + modules..."
-CROSS="${CROSS_COMPILE:-aarch64-linux-gnu-}"
-if [[ "$(uname -m)" == "aarch64" ]]; then
-  CROSS=""
-fi
-KMAKE=(make -C "$SRC" "O=$OUT" ARCH=arm64)
-[[ -n "$CROSS" ]] && KMAKE+=("CROSS_COMPILE=$CROSS")
+echo "[5/7] Configuring & compiling Tegra210 ARM64 kernel + modules (Clang ThinLTO)..."
+clang --version | head -n 1
+ld.lld --version | head -n 1
+KMAKE=(make -C "$SRC" "O=$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION=)
 
 "${KMAKE[@]}" -s defconfig
 {
@@ -97,9 +105,10 @@ KMAKE=(make -C "$SRC" "O=$OUT" ARCH=arm64)
 } > "$OUT/darcy.fragment"
 
 "$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" "$OUT/.config" "$OUT/darcy.fragment" >/dev/null
+"$SRC/scripts/config" --file "$OUT/.config" --set-str LOCALVERSION "-darcy-bbrv3-${BUILD_ID}" --disable LOCALVERSION_AUTO
 "${KMAKE[@]}" -s olddefconfig
 
-for req in CONFIG_ARCH_TEGRA_210_SOC CONFIG_R8169 CONFIG_TEGRA_WATCHDOG CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_FQ CONFIG_VFAT_FS CONFIG_TUN CONFIG_IP_ADVANCED_ROUTER CONFIG_IKCONFIG_PROC CONFIG_DEBUG_INFO_NONE CONFIG_PREEMPT_LAZY; do
+for req in CONFIG_ARCH_TEGRA_210_SOC CONFIG_R8169 CONFIG_TEGRA_WATCHDOG CONFIG_TCP_CONG_BBR CONFIG_DEFAULT_BBR CONFIG_NET_SCH_FQ CONFIG_VFAT_FS CONFIG_TUN CONFIG_IP_ADVANCED_ROUTER CONFIG_IKCONFIG_PROC CONFIG_DEBUG_INFO_NONE CONFIG_PREEMPT_LAZY CONFIG_LTO_CLANG_THIN; do
   grep -qx "${req}=y" "$OUT/.config" || { echo "ERROR: ${req}=y missing in final .config!" >&2; exit 4; }
 done
 for req_m in CONFIG_SENSORS_PWM_FAN CONFIG_SENSORS_INA3221 CONFIG_ZRAM CONFIG_TEGRA_SOCTHERM CONFIG_PWM_TEGRA CONFIG_TEGRA210_EMC CONFIG_NF_TABLES CONFIG_NFT_TPROXY; do
@@ -108,6 +117,10 @@ done
 
 "${KMAKE[@]}" -s -j"$(nproc)" KCFLAGS="-mtune=cortex-a57" Image.gz modules
 KREL="$("${KMAKE[@]}" -s kernelrelease)"
+if [[ "$KREL" != *"-darcy-bbrv3-${BUILD_ID}" ]] || (( ${#KREL} > 64 )); then
+  echo "ERROR: kernelrelease did not retain the unique build suffix: ${KREL}" >&2
+  exit 4
+fi
 echo "  -> Built kernelrelease: ${KREL}"
 
 echo "[6/7] Compiling darcy-system.dtb, firmware-only initramfs, and FIT image..."
