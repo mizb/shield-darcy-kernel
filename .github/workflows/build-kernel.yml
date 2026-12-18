@@ -96,7 +96,7 @@ jobs:
           make_latest: true
           body: |
             Automated ARM64 mainline kernel build for **NVIDIA SHIELD TV 2017 (`darcy`)**:
-            - Linux `${{ needs.check-version.outputs.version }}` + **BBRv3 (`BBR_VERSION=3`)** + `fq` + **Clang ThinLTO (`CONFIG_LTO_CLANG_THIN`)**
+            - Linux `${{ needs.check-version.outputs.version }}` + **BBRv3 (`BBR_VERSION=3`)** + `fq` + **Clang ThinLTO (`CONFIG_LTO_CLANG_THIN`)** + **MGLRU** + **AUDIT disabled**
             - Tegra210 `darcy` hardware patches (2014.5 MHz DFLL, soctherm, EMC refresh, PWM fan, INA3221, RTL8168g, `tegra_wdt`), headless bootargs (`cma=8M`)
             - Ready for zero-flash dual-slot `CAC:/slot-try.itb` trial boot with automatic watchdog rollback.
           files: |
