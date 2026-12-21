@@ -19,11 +19,19 @@
 	max-reason = <1>;
 };
 
-/* Disable unused onboard Wi-Fi (SDIO) and Bluetooth (UARTD) on headless wired gateway */
+/* Disable unused onboard Wi-Fi (SDIO), Bluetooth (UARTD), 3D GPU (GM20B), and HDA audio on headless wired gateway (preserves SOR1/simpledrm HDMI rescue console) */
 &{/mmc@700b0200} {
 	status = "disabled";
 };
 
 &{/serial@70006300} {
+	status = "disabled";
+};
+
+&{/gpu@57000000} {
+	status = "disabled";
+};
+
+&{/hda@70030000} {
 	status = "disabled";
 };
